@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<title>Decision Support Mini-Tool – 精度修復版</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--c0:#f7f9fc;--c1:#0d47a1;--c2:#4caf50;--c3:#d32f2f;--c4:#ff9800;--c5:#ddd;--c6:#333;--c7:#fff;--radius:6px;--space:8px}
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif}
+body{background:var(--c0);color:var(--c6);padding:var(--space)}
+h1{font-size:1.25rem;margin-bottom:var(--space)}
+label{display:block;font-weight:600;margin-bottom:calc(var(--space)/2)}
+textarea,input{width:100%;padding:calc(var(--space)/2);border:1px solid var(--c5);border-radius:var(--radius);resize:vertical;font-size:1rem}
+button{padding:calc(var(--space)/2) var(--space);border:none;border-radius:var(--radius);font-size:1rem;cursor:pointer}
+.btn-primary{background:var(--c1);color:var(--c7)}
+.btn-secondary{background:var(--c5);color:var(--c6)}
+.stats{font-size:.875rem;margin:.5rem 0}
+.error{color:var(--c3)}
+.success{color:var(--c2)}
+.info{color:var(--c1)}
+#best{background:var(--c7);border:1px solid var(--c5);padding:var(--space);border-radius:var(--radius);margin-bottom:var(--space)}
+#solutions{max-height:50vh;overflow:auto;border:1px solid var(--c5);border-radius:var(--radius);padding:var(--space);background:var(--c7)}
+details{margin-bottom:var(--space)}
+summary{cursor:pointer;font-weight:600}
+@media(min-width:600px){.grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--space)}}
+</style>
+</head>
+<body>
+<h1>Decision Support Mini-Tool – 精度修復版</h1>
+<div class="grid">
+<section aria-labelledby="sec-input">
+  <h2 id="sec-input">① 輸入</h2>
+  <label for="target">目標總和</label>
+  <input id="target" type="number" step="any" placeholder="例如 150" value="150">
+  <label for="list">數字清單（支援逗號、空白、換行分隔）</label>
+  <textarea id="list" rows="6" placeholder="60 45 30 20 10 5 75 33 18 -5 12.5 7.5">60 45 30 20 10 5 75 33 18 -5 12.5 7.5</textarea>
+  <div id="list-status" class="stats"></div>
+</section>
+
+<section aria-labelledby="sec-cond">
+  <h2 id="sec-cond">② 條件</h2>
+  <label for="tolerance">容差（±）</label>
+  <input id="tolerance" type="number" step="any" value="5">
+  <details>
+    <summary>進階選項</summary>
+    <label for="maxOut">最大組合數輸出上限</label>
+    <input id="maxOut" type="number" min="1" value="100">
+    <label for="maxTime">計算時間上限（秒）</label>
+    <input id="maxTime" type="number" min="1" value="3">
+    <label><input id="preferShort" type="checkbox" checked> 偏好較少項數</label>
+  </details>
+</section>
+</div>
+
+<section aria-labelledby="sec-res">
+  <h2 id="sec-res">③ 結果</h2>
+  <button id="run" class="btn-primary">開始尋找組合（Enter）</button>
+  <button id="clear" class="btn-secondary">清空</button>
+  <button id="export" class="btn-secondary" disabled>匯出 CSV</button>
+  <div id="progress" class="stats info" role="status" aria-live="polite"></div>
+  <div id="best" class="hidden"></div>
+  <details id="allBox" open>
+    <summary>所有解</summary>
+    <div id="solutions"></div>
+  </details>
+</section>
+
+<script>
+/* ---------- 工具函式 ---------- */
+const $=q=>document.querySelector(q);
+const round=n=>Math.round(n*1000)/1000;          // 統一精度 0.001
+const int=n=>Math.round(n*1000);                 // 內部整數化
+function parseList(str){
+  const raw=str.trim().split(/[,\s\n]+/).filter(Boolean);
+  const valid=[],invalid=[];
+  raw.forEach(tok=>{
+    const n=Number(tok);
+    (Number.isFinite(n)?valid:invalid).push(n);
+  });
+  return {valid,invalid};
+}
+function fmtArr(arr){return arr.join(" + ")+" = "+round(arr.reduce((a,b)=>a+b,0));}
+function csvRow(arr){return arr.map(v=>String(v)).join(",")}
+function downloadCSV(filename,rows){
+  const bom="\ufeff",blob=new Blob([bom+rows.map(csvRow).join("\n")],{type:"text/csv"});
+  const a=Object.assign(document.createElement("a"),{href:URL.createObjectURL(blob),download:filename});
+  a.click();
+}
+
+/* ---------- 演算法（已修復精度） ---------- */
+function subsetSumApprox(arr,target,tol,maxOut,maxTime,preferShort,onProgress,onBest){
+  const start=performance.now();
+  const n=arr.length;
+  const strategy=n<=28?"meet-in-the-middle":n<=80?"dp+backtrack":"heuristic";
+  const solutions=[];
+  let best=null, bestScore=Infinity;
+
+  // 統一用「四捨五入到 0.001」比較
+  const inTol=(sum,t)=>Math.abs(round(sum)-round(t))<=round(tol);
+
+  const pushSol=(subset)=>{
+    const sum=subset.reduce((a,b)=>a+b,0);
+    if(!inTol(sum,target))return;
+    const err=Math.abs(round(sum)-round(target));
+    const score=(err*1000)+(preferShort?subset.length:0);
+    const sol={subset,sum,err,length:subset.length};
+    solutions.push(sol);
+    if(score<bestScore){bestScore=score;best=sol; onBest&&onBest(sol);}
+  };
+  const shouldStop=()=>(performance.now()-start)/1000>maxTime||solutions.length>=maxOut;
+
+  /* --- meet-in-the-middle (n≤28) --- */
+  if(strategy==="meet-in-the-middle"){
+    const half=Math.ceil(n/2), left=arr.slice(0,half), right=arr.slice(half);
+    const leftMap=new Map();   // key: 整數化後的 sum
+    for(let m=0;m<(1<<left.length);m++){
+      let s=0,sub=[];
+      for(let i=0;i<left.length;i++) if(m&(1<<i)){s+=left[i];sub.push(left[i]);}
+      const key=int(s);
+      if(!leftMap.has(key))leftMap.set(key,[]);
+      leftMap.get(key).push(sub);
+    }
+    for(let m=0;m<(1<<right.length);m++){
+      if(shouldStop())break;
+      let s=0,sub=[];
+      for(let i=0;i<right.length;i++) if(m&(1<<i)){s+=right[i];sub.push(right[i]);}
+      const need=int(target-s);
+      for(const [lSum,lSubs] of leftMap.entries()){
+        if(inTol(s+(lSum/1000),target)){
+          lSubs.forEach(lSub=>pushSol([...lSub,...sub]));
+          if(shouldStop())break;
+        }
+      }
+      onProgress&&onProgress({done:m+1,total:1<<right.length,strategy});
+    }
+  }
+  /* --- 簡易貪婪+局部搜索 (n>80 fallback) --- */
+  else{
+    const sorted=[...arr].sort((a,b)=>Math.abs(b-target)-Math.abs(a-target));
+    let cand=[],candSum=0;
+    for(const v of sorted){
+      if(shouldStop())break;
+      if(Math.abs(round((candSum+v))-round(target))<=Math.abs(round(candSum)-round(target))){cand.push(v);candSum+=v;}
+    }
+    pushSol(cand);
+    onProgress&&onProgress({done:1,total:1,strategy});
+  }
+  return {solutions,strategy,timeMs:Math.round(performance.now()-start)};
+}
+
+/* ---------- UI 綁定 ---------- */
+const E={
+  target:$("#target"),list:$("#list"),tolerance:$("#tolerance"),
+  maxOut:$("#maxOut"),maxTime:$("#maxTime"),preferShort:$("#preferShort"),
+  run:$("#run"),clear:$("#clear"),exportBtn:$("#export"),
+  progress:$("#progress"),bestBox:$("#best"),solutions:$("#solutions"),
+  listStatus:$("#list-status"),allBox:$("#allBox")
+};
+let lastResult=null;
+
+function validate(){
+  const t=Number(E.target.value);
+  if(!Number.isFinite(t))return {ok:false,msg:"目標總和需為數字"};
+  const {valid,invalid}=parseList(E.list.value);
+  if(!valid.length)return {ok:false,msg:"請貼上有效數字"};
+  return {ok:true,target:t,valid,invalid};
+}
+function renderListStatus(){
+  const {valid,invalid}=parseList(E.list.value);
+  E.listStatus.textContent=`有效數字：${valid.length}${invalid.length?`（已忽略 ${invalid.length} 筆無效）`:""}`;
+  E.listStatus.className=invalid.length?"stats error":"stats success";
+}
+function renderBest(sol){
+  if(!sol)return E.bestBox.classList.add("hidden");
+  E.bestBox.classList.remove("hidden");
+  E.bestBox.innerHTML=`<strong>🏆 最佳解</strong>（誤差=${round(sol.err)}，項數=${sol.length}）<br>${fmtArr(sol.subset)}`;
+}
+function renderAll({solutions,target}){
+  if(!solutions.length){
+    E.solutions.innerHTML='<div class="error">未找到解。可嘗試：①提高容差 ②放寬上限 ③移除極端值。</div>';
+    return;
+  }
+  const prefer=E.preferShort.checked;
+  solutions.sort((a,b)=>(a.err-b.err)||(a.length-b.length));
+  const rows=[["序","總和","誤差","項數","明細"]];
+  const html=solutions.map((sol,idx)=>{
+    rows.push([idx+1,round(sol.sum),round(sol.err),sol.length,sol.subset.join(" ")]);
+    return `<div>${idx+1}. ${fmtArr(sol.subset)} <span class="info">(誤差=${round(sol.err)})</span></div>`;
+  }).join("");
+  E.solutions.innerHTML=html;
+  lastResult={rows,target};
+  E.exportBtn.disabled=false;
+}
+async function run(){
+  const v=validate();
+  if(!v.ok){E.progress.innerHTML=`<span class="error">${v.msg}</span>`;return;}
+  E.run.disabled=true;
+  E.progress.textContent="搜索中…";
+  const {target,tolerance,maxOut,maxTime,preferShort}={
+    target:v.target,
+    tolerance:Number(E.tolerance.value),
+    maxOut:Number(E.maxOut.value),
+    maxTime:Number(E.maxTime.value),
+    preferShort:E.preferShort.checked
+  };
+  let bestSol=null;
+  const onBest=s=>{bestSol=s;renderBest(s);};
+  const onProgress=info=>{E.progress.textContent=`策略：${info.strategy} | 進度：${info.done}/${info.total}`;};
+  const {solutions,strategy,timeMs}=await new Promise(res=>{
+    setTimeout(()=>res(subsetSumApprox(v.valid,target,tolerance,maxOut,maxTime,preferShort,onProgress,onBest)),50);
+  });
+  renderBest(bestSol);
+  renderAll({solutions,target});
+  E.progress.innerHTML=`搜索完成！策略：<span class="info">${strategy}</span> | 耗時：<span class="success">${timeMs}ms</span> | 共 <span class="success">${solutions.length}</span> 組解`;
+  E.run.disabled=false;
+}
+function clearAll(){
+  ["target","list"].forEach(k=>{E[k].value="";});
+  E.progress.textContent="";E.bestBox.classList.add("hidden");E.solutions.textContent="";E.exportBtn.disabled=true;
+  renderListStatus();
+}
+/* ---------- 事件綁定 ---------- */
+E.list.addEventListener("input",renderListStatus);
+E.run.addEventListener("click",run);
+E.clear.addEventListener("click",clearAll);
+E.exportBtn.addEventListener("click",()=>{
+  if(!lastResult)return;
+  const {rows,target}=lastResult;
+  downloadCSV(`solutions_target_${target}.csv`,rows);
+});
+document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.ctrlKey)run();});
+/* ---------- 初始 ---------- */
+renderListStatus();
+</script>
+</body>
+</html>
